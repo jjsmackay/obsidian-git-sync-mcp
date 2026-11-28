@@ -54,6 +54,16 @@ def make_lock(vault, rel="index.lock", age=0.0):
     return path
 
 
+def wait_until(predicate, timeout=5.0, interval=0.02):
+    """Poll ``predicate`` until true or timeout; return its final truthiness."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return predicate()
+
+
 def records(caplog, level, logger=WORKER_LOGGER):
     return [r for r in caplog.records if r.name == logger and r.levelno == level]
 

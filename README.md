@@ -215,6 +215,7 @@ on, then review the rest.
 | `VAULT_GIT_TOKEN` | _(empty)_ | HTTPS push credential, supplied to git at push time by a credential helper (never written to `.git/config`, never on a command line). Required for a tokenless HTTPS remote — startup fails closed without it; not needed for SSH or an embedded-credential URL. |
 | `VAULT_GIT_PUSH_DEBOUNCE` | `10` | Seconds the event queue must be quiet before the worker pushes batched commits. Positive number. |
 | `VAULT_GIT_PUSH_MAX_INTERVAL` | `300` | Upper bound (seconds) on time since last push, so sustained activity still pushes periodically. Positive number. |
+| `VAULT_GIT_PUSH_STALE_AFTER` | `0` | Seconds of continuous push failure before the `mcp` healthcheck fails. `0` = off. See [Monitoring](#monitoring). Non-negative integer. |
 | `VAULT_GIT_GIT_AUTHOR_NAME` | _(empty)_ | Commit author name. Empty = git's configured identity. |
 | `VAULT_GIT_GIT_AUTHOR_EMAIL` | _(empty)_ | Commit author email. Empty = git's configured identity. |
 | `VAULT_GIT_STAMP` | _(empty / on)_ | Frontmatter timestamp stamping. On by default; a falsey value (`0`/`false`/`no`/`off`) commits MCP-written files unstamped. |
@@ -246,9 +247,10 @@ Do not expose the published port directly to the internet.
 
 Four independent layers, each answering a different question:
 
-- **mcp container healthcheck** — a dependency-free TCP connect to the MCP port,
-  baked into the image `HEALTHCHECK` (so `docker compose ps` reports health).
-  Answers: is the port accepting connections?
+- **mcp container healthcheck** — the image `HEALTHCHECK`
+  (`obsidian-git-sync-healthcheck`), so `docker compose ps` reports health.
+  Answers: is the port accepting connections? Optionally also: have pushes been
+  failing for too long? (see below)
 - **Sidecar sync-freshness healthcheck** — the `obsidian-sync` image's
   `HEALTHCHECK`, asserting that `ob`'s sync log has been written recently.
   Answers: is Obsidian Sync actually still syncing? A liveness probe cannot
@@ -258,13 +260,34 @@ Four independent layers, each answering a different question:
   server's outbound liveness ping. Answers: is the server process alive?
 - **Git-sync push heartbeat** (`VAULT_GIT_HEARTBEAT_URL`) — fired by the
   worker after each successful push. Answers: is sync actually reaching the
-  remote? (Never fires in commit-only mode.)
+  remote? (Never fires in commit-only mode.) This is the recommended way to
+  catch a push outage: the monitor is outside the container, so it also
+  notices a dead container or host.
 
 **Detection is not recovery.** Neither Docker nor Compose restarts a container
 because it went unhealthy — `restart: unless-stopped` acts on a process that
 *exits*, and a hung process never does. To turn an unhealthy verdict into a
 restart you need something watching health: an orchestrator configured to act on
 it, Swarm, or an external supervisor.
+
+### Push failures
+
+A failed push logs git's own error (credentials in URLs redacted) at error
+level, e.g. `git-worker push failed (rc=128; failing for 0s, 1 attempts):
+remote: Invalid username or token.` Repeats of the same error drop to debug,
+with an hourly warning while the streak lasts; a different error, and the
+eventual recovery, each log once. After a restart the worker always attempts a
+push, so commits a failed run left behind go out without waiting for a new edit.
+
+To make a sustained outage visible in `docker compose ps` too, set
+`VAULT_GIT_PUSH_STALE_AFTER` (e.g. `10800` for three hours). The healthcheck
+then fails once pushes have failed continuously for that long, judged from a
+record the worker keeps at `/tmp/obsidian-git-sync/push-state.json`. It is
+**off by default** because some setups act on the `mcp` container's health:
+Traefik stops routing to an unhealthy container, and Swarm or an autoheal
+supervisor restarts it. A restart cannot fix a revoked credential, so either
+reaction turns a backup outage into an MCP outage. Turn it on where health is
+only reported, not acted on.
 
 ### Stale git locks
 

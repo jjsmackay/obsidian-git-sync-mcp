@@ -28,6 +28,7 @@ from obsidian_git_sync.git_ops import GitOps
 from obsidian_git_sync.worker import GitWorker, _mcp_message
 
 from _helpers import (
+    wait_until,
     WORKER_LOGGER, fixed_rc, git, make_lock, make_worker, records, start_extension, warnings,
 )
 
@@ -46,14 +47,6 @@ def _bare_log(bare, ref="refs/heads/main") -> list[str]:
     return [line for line in out.splitlines() if line]
 
 
-def _wait_until(predicate, timeout=5.0, interval=0.02):
-    """Poll ``predicate`` until true or timeout; return its final truthiness."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if predicate():
-            return True
-        time.sleep(interval)
-    return predicate()
 
 
 # --- Commit message formatting -------------------------------------------------
@@ -168,7 +161,7 @@ def test_push_batches_multiple_commits_after_quiet(git_remote_vault):
             events.put(SyncEvent.mcp_write("created", [name]))
 
         # Wait until the bare remote has all three commits on top of "initial".
-        ok = _wait_until(lambda: len(_bare_log(bare)) == 4)
+        ok = wait_until(lambda: len(_bare_log(bare)) == 4)
         assert ok, _bare_log(bare)
     finally:
         w.stop()
@@ -190,7 +183,7 @@ def test_commit_only_mode_no_push(git_remote_vault):
         (vault / "a.md").write_text("x")
         events.put(SyncEvent.mcp_write("created", ["a.md"]))
         # Local commit appears...
-        assert _wait_until(lambda: _log_messages(vault) and _log_messages(vault)[0] == "mcp: created a.md")
+        assert wait_until(lambda: _log_messages(vault) and _log_messages(vault)[0] == "mcp: created a.md")
         # ...give a push window the chance to (wrongly) fire, then assert it didn't.
         time.sleep(0.3)
     finally:

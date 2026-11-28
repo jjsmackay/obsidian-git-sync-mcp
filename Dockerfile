@@ -38,10 +38,10 @@ USER appuser
 # The MCP transport port (upstream default 8420; overridable via VAULT_MCP_PORT).
 EXPOSE 8420
 
-# Liveness: a dependency-free TCP connect to the MCP port. python is in the base
-# image, so no curl/wget is required. Exit 0 when the socket accepts a connection.
+# Health: a TCP connect to the MCP port, plus an optional push-staleness check
+# (VAULT_GIT_PUSH_STALE_AFTER, off by default). See healthcheck.py.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD ["python", "-c", "import os,socket,sys; s=socket.socket(); s.settimeout(3); sys.exit(0 if s.connect_ex(('127.0.0.1', int(os.environ.get('VAULT_MCP_PORT','8420'))))==0 else 1)"]
+    CMD ["obsidian-git-sync-healthcheck"]
 
 # Our entry point: builds GitSyncExtension(), validates fail-closed, runs serve([ext]).
 CMD ["obsidian-git-sync-mcp"]
