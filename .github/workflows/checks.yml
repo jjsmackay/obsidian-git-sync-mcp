@@ -2,9 +2,8 @@
 # OpenSpec validation of all specs and changes, and a gitleaks secret scan.
 # Image builds stay in build-containers.yml.
 #
-# No secrets to configure. gitleaks-action needs no licence on a personal-account
-# repo; it reads the PR's commit list with the built-in GITHUB_TOKEN, which is
-# why that one job also gets pull-requests: read.
+# No secrets to configure: gitleaks-action needs no licence on a personal-account
+# repo and authenticates with the built-in GITHUB_TOKEN.
 name: checks
 
 on:
@@ -16,25 +15,23 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR supersedes the run still going for the old head.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
-    # Some tests build real repos and the git-sync config check needs a
-    # committer identity; the runner has no global git config to supply one.
-    env:
-      GIT_AUTHOR_NAME: ci
-      GIT_AUTHOR_EMAIL: ci@example.invalid
-      GIT_COMMITTER_NAME: ci
-      GIT_COMMITTER_EMAIL: ci@example.invalid
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
       # setup-uv stopped publishing floating major tags after v7, so pin the release.
       - name: Set up uv
         uses: astral-sh/setup-uv@v10.4.0
         with:
           enable-cache: true
+          python-version: "3.12"   # matches the mcp image (python:3.12-slim)
 
       # Needs the dev extra and `python -m`: bare pytest isn't on the path.
       - name: Run tests
@@ -43,8 +40,7 @@ jobs:
   openspec:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
 
       - name: Set up Node
         uses: actions/setup-node@v7
@@ -60,11 +56,10 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: read   # gitleaks-action reads the PR's commit list
     steps:
       # Full history so the scan covers every commit in the push or PR range.
-      - name: Checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
