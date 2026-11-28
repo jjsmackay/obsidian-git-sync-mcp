@@ -79,7 +79,11 @@ because rc 128 covers almost every push failure.
 A push cycle that times out (a hung fetch, rebase or push raises
 `TimeoutExpired` out of `_push_once`) is recorded as a failure with code
 `timeout`. Without that, a blackholed network would hang every cycle before the
-push's own failure path and never start a streak.
+push's own failure path and never start a streak. Any other exception out of the
+cycle (git not executable, an `OSError` from the subprocess layer, a bug) is
+recorded the same way with code `exception` and the exception's type and message
+as the diagnostic. Its traceback rides on the streak's loud entries only, so a
+persistent fault doesn't log a traceback on every retry.
 
 The file handling (atomic write, read, clear) lives in a small stdlib-only
 `push_state` module shared by the worker and the healthcheck. Durations reuse

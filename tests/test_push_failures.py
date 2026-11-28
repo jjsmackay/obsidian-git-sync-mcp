@@ -233,6 +233,32 @@ def test_push_cycle_timeout_counts_as_a_failure(git_remote_vault, tmp_path, capl
     assert len(errors) == 1 and "rc=timeout" in errors[0].getMessage()
 
 
+def test_unexpected_push_cycle_error_counts_as_a_failure(git_remote_vault, tmp_path, caplog):
+    """An error that isn't a git failure or timeout still starts a streak, quietly."""
+    vault, _ = git_remote_vault
+    path = tmp_path / "push-state.json"
+    caplog.set_level(logging.DEBUG, logger="obsidian_git_sync.worker")
+    w = make_worker(
+        EventQueue(), vault, remote="origin", branch="main", push_state_path=path
+    )
+
+    def broken(*a):
+        raise PermissionError(13, "Permission denied", "git")
+
+    w.git.push = broken
+    for _ in range(3):
+        w._maybe_push()
+
+    loud = _above_debug(caplog)
+    assert len(loud) == 1
+    assert loud[0].levelno == logging.ERROR
+    assert "rc=exception" in loud[0].getMessage()
+    assert "PermissionError" in loud[0].getMessage()
+    assert loud[0].exc_info is not None  # traceback on the loud entry only
+    assert all(r.exc_info is None for r in caplog.records if r.levelno == logging.DEBUG)
+    assert json.loads(path.read_text())["attempts"] == 3
+
+
 # --- 3. Push-state record (#7, worker side) ------------------------------------
 
 def test_record_written_on_first_failure_kept_then_cleared(git_remote_vault, tmp_path):

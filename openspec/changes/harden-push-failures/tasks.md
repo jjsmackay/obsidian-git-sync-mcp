@@ -18,6 +18,7 @@
 - [x] 3.2 Leave an existing record alone at startup when a remote is configured, and delete it at startup in commit-only mode; verify with two tests seeding a record before construction
 - [x] 3.3 Make write and delete errors fail-soft (log at WARNING, worker keeps running); verify with a test pointing the path at an unwritable location and asserting the push loop continues
 - [x] 3.4 Verify commits and sweeps never touch the record: with a streak recorded, process an `MCP_WRITE` and a `SYNC_SWEEP` and assert `failing_since` is unchanged
+- [x] 3.5 Count any other exception out of the push cycle as a failed push (code `exception`, traceback on entries above debug only); verify with a test that makes `git.push` raise `OSError` three times and asserts one ERROR entry carrying a traceback, quieter repeats, and a written record
 
 ## 4. Healthcheck and configuration (#7, container side)
 

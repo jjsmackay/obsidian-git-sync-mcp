@@ -391,8 +391,15 @@ class GitWorker:
             self._record_push_failure(
                 "timeout", f"git timed out after {self.git.timeout}s"
             )
-        except Exception:
-            logger.exception("git-worker push cycle failed")
+        except Exception as exc:
+            # Anything else that stops the cycle (git missing or not executable,
+            # an OSError from the subprocess layer, a bug here) is a failed push
+            # too: otherwise it never starts a streak, so the healthcheck stays
+            # blind, and it logs a traceback on every retry. The traceback goes
+            # with the streak's loud entries only.
+            self._record_push_failure(
+                "exception", f"{type(exc).__name__}: {exc}", exc_info=True
+            )
 
     def _push_once(self) -> None:
         """One fetch -> rebase -X theirs -> push attempt; clear unpushed on success."""
@@ -449,7 +456,9 @@ class GitWorker:
             last_error=str(record.get("last_error", "")),
         )
 
-    def _record_push_failure(self, rc: int | str, stderr: str) -> None:
+    def _record_push_failure(
+        self, rc: int | str, stderr: str, *, exc_info: bool = False
+    ) -> None:
         """Log a failed push as part of a streak, not as one line per attempt.
 
         Error for the streak's first failure in this process, warning when git's
@@ -488,6 +497,7 @@ class GitWorker:
             locks.format_age(self._wall() - streak.failing_since),
             streak.attempts,
             diagnostic,
+            exc_info=exc_info,
         )
 
     def _record_push_success(self) -> None:
