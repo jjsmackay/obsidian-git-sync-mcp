@@ -19,6 +19,13 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    # Some tests build real repos and the git-sync config check needs a
+    # committer identity; the runner has no global git config to supply one.
+    env:
+      GIT_AUTHOR_NAME: ci
+      GIT_AUTHOR_EMAIL: ci@example.invalid
+      GIT_COMMITTER_NAME: ci
+      GIT_COMMITTER_EMAIL: ci@example.invalid
     steps:
       - name: Checkout
         uses: actions/checkout@v7
