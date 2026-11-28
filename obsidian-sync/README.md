@@ -178,7 +178,7 @@ syncs the whole vault, folder included.
 
 ```bash
 # .env: NESTED_SYNC_SUBPATH=Team   (folder path relative to the vault root)
-docker compose --profile obsidian --profile nested up -d
+docker compose --profile nested up -d   # selects the main sidecar too
 docker exec -it <stack>-obsidian-sync-nested-1 bootstrap   # pick the folder's remote
 ```
 
@@ -186,8 +186,11 @@ docker exec -it <stack>-obsidian-sync-nested-1 bootstrap   # pick the folder's r
   share login or sync state. `ob` keeps its lock at `<folder>/.obsidian/`,
   and the main client skips nested dot-folders, so neither sees the other's
   plumbing.
-- Settings sync is off for the nested client (`SYNC_CONFIGS=`): `.obsidian`
-  belongs to the outer vault.
+- Settings sync is off for the nested client by default: `.obsidian` belongs to
+  the outer vault. Set `NESTED_SYNC_CONFIGS` if the folder's remote should carry
+  its own settings.
+- It starts after the main sidecar (`depends_on`). That orders start-up only;
+  it does not wait for the main client to finish a first pull.
 - `nested-guard` refuses to start (or bootstrap) unless `VAULT_PATH` is an
   existing folder strictly inside the vault, so an empty `NESTED_SYNC_SUBPATH`
   can never point a second client at the whole vault. Create the folder first.
@@ -205,4 +208,15 @@ sync start (and by `bootstrap`), so a changed value takes effect on restart.
 |---|---|
 | `SYNC_DEVICE_NAME` | Device name in Sync version history (default `headless`; read by `bootstrap` only) |
 | `SYNC_CONFIGS` | If set, passed to `ob sync-config --configs` (empty = no settings sync) |
-| `SYNC_FILE_TYPES` | If set, passed to `ob sync-config --file-types` |
+| `SYNC_FILE_TYPES` | If set, passed to `ob sync-config --file-types` (empty = no attachments) |
+
+Set them in `.env`. Each sidecar has its own pair:
+
+| In `.env` | Reaches | When unset |
+|---|---|---|
+| `SYNC_CONFIGS`, `SYNC_FILE_TYPES` | main sidecar | not passed; `ob`'s current values stay |
+| `NESTED_SYNC_CONFIGS` | nested sidecar, as `SYNC_CONFIGS` | empty: settings sync off |
+| `NESTED_SYNC_FILE_TYPES` | nested sidecar, as `SYNC_FILE_TYPES` | `image,audio,video,pdf`, `ob`'s default |
+
+An empty value is a value: `SYNC_FILE_TYPES=` in `.env` clears the list. Leave a
+line out, or commented, to leave the setting alone.
