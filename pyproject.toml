@@ -11,10 +11,12 @@ dependencies = [
     # the fork used to carry has landed upstream: the write-listener seam (#62),
     # the OAuth protected-resource subpath fix (#75) and the mcp<2 cap. The pin
     # stays on the fork so fork-only features can ship before they land upstream.
+    # 7ced03d = da6bcdb + one fork commit, the write-guard seam (fork PR #8,
+    # proposed upstream as #124). Inert until an extension registers a guard.
     # Pinned to a SHA, not a branch, so builds are reproducible and the Docker
     # layer cache re-resolves the dep on each bump. A rebase rewrites SHAs, so
     # re-pin after one.
-    "obsidian-web-mcp @ git+https://github.com/jjsmackay/obsidian-web-mcp@da6bcdbaca5cbc8e3e10b0abecd5446a4aa7e685",
+    "obsidian-web-mcp @ git+https://github.com/jjsmackay/obsidian-web-mcp@7ced03d9376ebbcdac039e30c97ec36b96845de7",
     # Formatting-preserving YAML round-trip for frontmatter stamping: preserves
     # users' quotes, key order, and comments, and (with a quote-strip post-process)
     # emits the Obsidian Linter's unquoted timestamp form so desktop and server
