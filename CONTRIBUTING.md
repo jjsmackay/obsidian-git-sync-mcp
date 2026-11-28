@@ -34,8 +34,7 @@ The body becomes the commit message on `main`, so keep it to what a future reade
 - 3 to 10 bullets: what changed, why, and any spec impact.
 - Say what you checked, with numbers (test counts, scenarios run), and what you didn't check or left alone.
 - State merge order or dependencies, e.g. "Best merged after #8".
-- Put any asks at the end, answerable in a word ("Ask: merge?").
-- More context (detailed verification, design working, review back-and-forth) goes in a follow-up PR comment, not the body.
+- Questions for the reviewer and extra context (detailed verification, design working, review back-and-forth) go in a follow-up PR comment, not the body. No "Ask: merge?" line: opening the PR is the ask.
 - AI-assisted PRs keep their `Co-Authored-By:` trailer in the PR body, because the squash drops branch commit messages. No session URLs (`Claude-Session:` or similar).
 
 ## Tests
