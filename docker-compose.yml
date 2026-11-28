@@ -50,8 +50,9 @@ services:
     #   - "GIT_SSH_COMMAND=ssh -i /home/appuser/.ssh/id_ed25519 -o StrictHostKeyChecking=accept-new"
 
     # No healthcheck block here on purpose: Compose inherits the image's
-    # HEALTHCHECK (the TCP port check baked into the Dockerfile), so `docker
-    # compose ps` reports health without duplicating the command where it could drift.
+    # HEALTHCHECK (the MCP port check, plus the push-staleness check when
+    # VAULT_GIT_PUSH_STALE_AFTER is set), so `docker compose ps` reports health
+    # without duplicating the command where it could drift.
 
   # --- obsidian-sync sidecar ---------------------------------------------------
   # Optional Obsidian Headless Sync sidecar. Opt-in via the `obsidian` profile:

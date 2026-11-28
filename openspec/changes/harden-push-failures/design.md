@@ -67,12 +67,23 @@ URL, which `VAULT_GIT_REMOTE` doesn't prevent.
 
 ### 3. Streak logging lives in the worker, keyed on the diagnostic
 
-The worker keeps `_push_streak`: start time (monotonic, for duration), wall
-start time (for the state file), attempt count, the current diagnostic, and the
-time of the last reminder. Log levels follow the spec. The reminder interval is
+The worker keeps `_push_streak`: the wall-clock start time (written to the state
+file, and used for the logged duration so it stays right across a restart), the
+attempt count, the last diagnostic, and the monotonic time of the last entry
+logged above debug (`None` until this process has logged one, which makes the
+first failure after a restart log at error). Log levels follow the spec. The reminder interval is
 a module constant (3600 s), not configuration. This mirrors `_record_failure`'s
 transition-not-repeat rule but keys on the diagnostic text rather than the rc,
 because rc 128 covers almost every push failure.
+
+A push cycle that times out (a hung fetch, rebase or push raises
+`TimeoutExpired` out of `_push_once`) is recorded as a failure with code
+`timeout`. Without that, a blackholed network would hang every cycle before the
+push's own failure path and never start a streak.
+
+The file handling (atomic write, read, clear) lives in a small stdlib-only
+`push_state` module shared by the worker and the healthcheck. Durations reuse
+`locks.format_age`, so lock ages and push ages read the same in the log.
 
 ### 4. Push-state record: a JSON file under `/tmp`, written on transitions
 
@@ -80,9 +91,10 @@ Path `/tmp/obsidian-git-sync/push-state.json`. The worker gets it as a
 constructor argument so tests use a tmp dir. Contents:
 `{"failing_since": <unix seconds>, "attempts": N, "last_error": "<diagnostic>"}`.
 
-- Written on the first failure of a streak and on each warning-level log entry,
-  so attempts and the error stay roughly current without writing on every
-  retry. Deleted on a successful push. A missing file means not failing.
+- Written on every failed push, so the attempt count and last error the
+  healthcheck prints stay true. That's one small write per retry (every 10 s by
+  default), and only during an outage. Deleted on a successful push. A missing
+  file means not failing.
 - Written atomically (temp file in the same directory, then `os.replace`), so
   the healthcheck never reads a half-written file.
 - On startup the worker does not clear it, so `docker restart` keeps the
@@ -113,10 +125,12 @@ New entry point `obsidian-git-sync-healthcheck` (module
 4. If `now - failing_since >= threshold`, print the duration, threshold, attempts
    and `last_error`, then exit 1. Otherwise print `ok` and exit 0.
 
-The module imports only the standard library, not `config` or upstream, so it
-starts fast within the 5 s healthcheck timeout and doesn't depend on
-`VAULT_PATH` resolving. It parses the threshold itself and falls back to the
-default if it's invalid. Startup validation has already refused invalid values,
+The module reads its settings from `config` (stdlib-only, and the single source
+of the defaults and the record path) and `push_state`. Importing the package
+also loads the upstream server through `__init__`; measured at about 50 ms, which
+is well within the 5 s healthcheck timeout. It never touches git and doesn't
+depend on `VAULT_PATH` resolving. An unparsable threshold falls back to the
+default (off). Startup validation has already refused invalid values,
 so that fallback only matters if someone changes the env on a running container.
 
 Alternative: a shell script like the sidecar's. Rejected because the `mcp` image

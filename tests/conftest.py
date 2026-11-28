@@ -151,3 +151,15 @@ def reset_write_listeners():
     write_events._write_listeners.clear()
     yield
     write_events._write_listeners[:] = saved
+
+
+@pytest.fixture(autouse=True)
+def push_state_in_tmp(tmp_path, monkeypatch):
+    """Point the push-state record at a per-test path, never the real /tmp one.
+
+    ``GitWorker.from_config`` (and so every extension test) writes or clears it.
+    """
+    import obsidian_git_sync.config as gs_config
+    path = tmp_path / "push-state" / "push-state.json"
+    monkeypatch.setattr(gs_config, "PUSH_STATE_PATH", path)
+    return path

@@ -94,12 +94,19 @@ is configured, the worker SHALL remove any existing record at startup. A failure
 to write the record SHALL be logged and SHALL NOT stop the worker.
 
 The record SHALL reflect push outcomes only. Commits, sweeps and idle cycles
-SHALL NOT set or clear it.
+SHALL NOT set or clear it. A push cycle that times out before completing, at
+any step, SHALL count as a failed push.
 
 #### Scenario: First failed push starts a streak
 
 - **WHEN** a push fails and no streak is recorded
 - **THEN** the record shows pushes failing since the time of that failure
+
+#### Scenario: A hung push cycle counts as a failure
+
+- **WHEN** a git command in the push cycle times out, so no push result is
+  returned
+- **THEN** the failure is logged and recorded as part of the streak
 
 #### Scenario: Further failures keep the start time
 

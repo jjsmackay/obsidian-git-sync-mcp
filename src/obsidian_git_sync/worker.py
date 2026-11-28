@@ -26,17 +26,57 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 
-from . import config, heartbeat, locks, stamping
+from . import config, heartbeat, locks, push_state, stamping
 from .credential_helper import HELPER_NAME
 from .events import MCP_WRITE, SYNC_SWEEP, EventQueue
 from .git_ops import GitOps
 
 logger = logging.getLogger(__name__)
+
+# A push-failure streak whose error hasn't changed logs at debug, plus a warning
+# reminder at most this often, so a long outage stays visible without one line
+# per ~10 s retry.
+_PUSH_REMINDER_INTERVAL = 3600.0
+
+# git's useful line comes last ("remote: Invalid username or token", "fatal:
+# Authentication failed for ..."), so the diagnostic keeps the tail.
+_DIAGNOSTIC_LINES = 5
+_DIAGNOSTIC_MAX_CHARS = 500
+
+# The userinfo part of any URL: "https://user:token@host" -> "https://***@host".
+_URL_USERINFO = re.compile(r"([a-z][a-z0-9+.-]*://)[^/\s@]+@", re.IGNORECASE)
+
+
+def _push_diagnostic(stderr: str) -> str:
+    """git's error output reduced to one bounded, credential-free log fragment.
+
+    The last few non-empty lines joined with `` | ``, URL credentials redacted,
+    then truncated. Redacting BEFORE truncating means a cut can never leave part
+    of a secret behind.
+    """
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    text = _URL_USERINFO.sub(r"\1***@", " | ".join(lines[-_DIAGNOSTIC_LINES:]))
+    return text[:_DIAGNOSTIC_MAX_CHARS] or "(no output from git)"
+
+
+@dataclass
+class _PushStreak:
+    """An unbroken run of failed pushes, cleared by the next successful one."""
+
+    failing_since: float  # wall clock: the healthcheck reads it from another process
+    attempts: int = 0
+    last_error: str = ""
+    # Monotonic time of the last entry logged above debug; None = nothing logged
+    # yet in this process, so the next failure logs at error.
+    last_logged: float | None = None
 
 
 def _mcp_message(operation: str | None, paths: tuple[str, ...]) -> str:
@@ -85,6 +125,7 @@ class GitWorker:
         push_debounce: float = 10.0,
         push_max_interval: float = 300.0,
         heartbeat_url: str = "",
+        push_state_path: Path | None = None,
     ) -> None:
         self.events = events
         self.git = git
@@ -97,11 +138,21 @@ class GitWorker:
         # heartbeat_url == "" -> no push heartbeat (the default).
         self._heartbeat_url = heartbeat_url
 
+        # Where the push-failure streak is recorded for the healthcheck; None
+        # records nothing (tests that don't exercise it).
+        self._push_state_path = push_state_path
+        # Set after a failed record write so a read-only /tmp warns once, not
+        # on every retry; cleared by the next write that succeeds.
+        self._push_state_broken = False
+
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         # Set when a commit is made and cleared on a successful push; the loop
         # pushes only when this is set, so a quiet idle queue never pushes.
-        self._unpushed = False
+        # Starts SET when a remote is configured: commits an earlier run failed
+        # to push must not wait for a new vault edit, so the first quiet window
+        # after startup always attempts a push (a no-op when nothing is pending).
+        self._unpushed = bool(remote)
         # Monotonic-ish wall clock of the last successful push, to enforce the
         # max-interval guard under sustained load.
         self._last_push = self._now()
@@ -110,6 +161,15 @@ class GitWorker:
         # streak. Only this thread reads or writes it, so no lock. Only a clean
         # cycle clears it -- an idle one (no git attempted) leaves it alone.
         self._degraded_rc: int | str | None = None
+        # The current push-failure streak, or None while pushes succeed. Seeded
+        # from an existing record so a restart doesn't hide an ongoing streak.
+        self._push_streak: _PushStreak | None = None
+        if remote:
+            self._push_streak = self._load_push_streak()
+        else:
+            # Commit-only: nothing pushes, so a leftover record could only ever
+            # report a false failure.
+            self._update_push_state(None)
 
     @property
     def degraded(self) -> bool:
@@ -123,6 +183,10 @@ class GitWorker:
     @staticmethod
     def _now() -> float:
         return time.monotonic()
+
+    @staticmethod
+    def _wall() -> float:
+        return time.time()
 
     @classmethod
     def from_config(cls, events: EventQueue, vault) -> "GitWorker":
@@ -147,6 +211,7 @@ class GitWorker:
             push_debounce=config.push_debounce(),
             push_max_interval=config.push_max_interval(),
             heartbeat_url=config.heartbeat_url(),
+            push_state_path=config.PUSH_STATE_PATH,
         )
 
     # --- Thread lifecycle --------------------------------------------------
@@ -320,8 +385,12 @@ class GitWorker:
         try:
             self._push_once()
         except subprocess.TimeoutExpired:
-            # A wedged fetch/rebase/push: logged in GitOps. Retry next cycle.
-            pass
+            # A wedged fetch/rebase/push (GitOps logged the timeout). It counts as
+            # a failed push: a blackholed network hangs every cycle here and never
+            # reaches push's own failure path. Retry next cycle.
+            self._record_push_failure(
+                "timeout", f"git timed out after {self.git.timeout}s"
+            )
         except Exception:
             logger.exception("git-worker push cycle failed")
 
@@ -350,6 +419,7 @@ class GitWorker:
         if push.ok:
             self._unpushed = False
             self._last_push = self._now()
+            self._record_push_success()
             # Fire the push heartbeat only after a confirmed push (never on
             # failure, and commit-only mode never reaches here) and only when a
             # URL is configured. ping() is itself fail-soft, and the whole push
@@ -358,4 +428,99 @@ class GitWorker:
                 heartbeat.ping(self._heartbeat_url)
         else:
             # Logged + swallowed; commits stay unpushed and retry next cycle.
-            logger.warning("git-worker push failed (rc=%s)", push.rc)
+            self._record_push_failure(push.rc, push.stderr)
+
+    # --- Push-failure streak -------------------------------------------------
+
+    def _load_push_streak(self) -> _PushStreak | None:
+        """Resume a streak recorded by an earlier run, if there is one.
+
+        An existing record means pushes were failing when the last run stopped:
+        keep its start time so a restart can't reset the healthcheck's clock.
+        """
+        if self._push_state_path is None:
+            return None
+        record = push_state.read(self._push_state_path)
+        if record is None:
+            return None
+        return _PushStreak(
+            failing_since=record["failing_since"],
+            attempts=int(record.get("attempts", 0)),
+            last_error=str(record.get("last_error", "")),
+        )
+
+    def _record_push_failure(self, rc: int | str, stderr: str) -> None:
+        """Log a failed push as part of a streak, not as one line per attempt.
+
+        Error for the streak's first failure in this process, warning when git's
+        error changes or the hourly reminder is due, debug otherwise. The record
+        the healthcheck reads is refreshed on every failure, so its attempt count
+        and last error stay true (one small write per retry, during an outage only).
+        """
+        diagnostic = _push_diagnostic(stderr)
+        now = self._now()
+        streak = self._push_streak
+        if streak is None:
+            streak = self._push_streak = _PushStreak(failing_since=self._wall())
+        streak.attempts += 1
+        previous = streak.last_error
+        streak.last_error = diagnostic
+        self._update_push_state(streak)
+
+        if streak.last_logged is None:
+            level, note = logging.ERROR, ""
+        elif diagnostic != previous:
+            level, note = logging.WARNING, "error changed; "
+        elif now - streak.last_logged >= _PUSH_REMINDER_INTERVAL:
+            level, note = logging.WARNING, ""
+        else:
+            logger.debug(
+                "git-worker push failed again (rc=%s, attempt %d)", rc, streak.attempts
+            )
+            return
+
+        streak.last_logged = now
+        logger.log(
+            level,
+            "git-worker push failed (rc=%s; %sfailing for %s, %d attempts): %s",
+            rc,
+            note,
+            locks.format_age(self._wall() - streak.failing_since),
+            streak.attempts,
+            diagnostic,
+        )
+
+    def _record_push_success(self) -> None:
+        """End any streak: log the recovery once and remove the record."""
+        streak = self._push_streak
+        if streak is None:
+            return
+        self._push_streak = None
+        logger.info(
+            "git-worker push recovered after %d failed attempts over %s",
+            streak.attempts,
+            locks.format_age(self._wall() - streak.failing_since),
+        )
+        self._update_push_state(None)
+
+    def _update_push_state(self, streak: _PushStreak | None) -> None:
+        """Write (or, for None, remove) the healthcheck's record. Fail-soft."""
+        path = self._push_state_path
+        if path is None:
+            return
+        try:
+            if streak is None:
+                push_state.clear(path)
+            else:
+                push_state.write(
+                    path,
+                    failing_since=streak.failing_since,
+                    attempts=streak.attempts,
+                    last_error=streak.last_error,
+                )
+        except OSError as exc:
+            log = logger.debug if self._push_state_broken else logger.warning
+            log("git-worker could not update the push-state record %s: %s", path, exc)
+            self._push_state_broken = True
+        else:
+            self._push_state_broken = False

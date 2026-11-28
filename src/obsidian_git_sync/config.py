@@ -17,6 +17,7 @@ container-deployment change.
 
 import os
 import subprocess
+from pathlib import Path
 from urllib.parse import urlsplit
 
 # Single enabling flag for the whole extension. Empty/unset = disabled (the default).
@@ -60,6 +61,19 @@ VAULT_GIT_PUSH_DEBOUNCE = os.environ.get("VAULT_GIT_PUSH_DEBOUNCE", "10")
 #
 #   VAULT_GIT_PUSH_MAX_INTERVAL -- positive number of seconds (default 300).
 VAULT_GIT_PUSH_MAX_INTERVAL = os.environ.get("VAULT_GIT_PUSH_MAX_INTERVAL", "300")
+
+# Push staleness for the container healthcheck: once pushes have failed
+# continuously for this many seconds, the healthcheck fails. Off by default,
+# because some setups stop routing to (or restart) an unhealthy container, which
+# would turn a backup outage into an MCP outage. Read by healthcheck.py.
+#
+#   VAULT_GIT_PUSH_STALE_AFTER -- non-negative integer seconds; 0 disables (default 0).
+VAULT_GIT_PUSH_STALE_AFTER = os.environ.get("VAULT_GIT_PUSH_STALE_AFTER", "0")
+
+# Where the worker records an ongoing push-failure streak for the healthcheck to
+# read (see push_state.py). Outside the vault on purpose: inside it, the sweep
+# would commit it and Obsidian Sync could ship it to devices. Not configurable.
+PUSH_STATE_PATH = Path("/tmp/obsidian-git-sync/push-state.json")
 
 # Optional commit author identity. When set, the worker commits with this name/
 # email via ``git -c user.name=… -c user.email=…`` so commits carry a stable
@@ -176,6 +190,19 @@ def push_max_interval() -> float:
     return float(VAULT_GIT_PUSH_MAX_INTERVAL)
 
 
+def push_stale_after() -> int:
+    """Seconds of continuous push failure before the healthcheck fails; 0 = off.
+
+    Parses ``VAULT_GIT_PUSH_STALE_AFTER``. Startup validation rejects a bad value,
+    but the healthcheck runs in its own process and may see an env changed since,
+    so an unparsable value here falls back to the default (off) instead of raising.
+    """
+    try:
+        return max(0, int(VAULT_GIT_PUSH_STALE_AFTER))
+    except ValueError:
+        return 0
+
+
 def author_name() -> str | None:
     """The configured commit author name, or None when unset."""
     return VAULT_GIT_GIT_AUTHOR_NAME.strip() or None
@@ -264,6 +291,20 @@ def validate_gitsync() -> None:
             raise ValueError(f"{name} must be a number of seconds")
         if value <= 0:
             raise ValueError(f"{name} must be a positive number of seconds")
+
+    # Push staleness: a non-negative integer, 0 disabling the healthcheck's push
+    # check. Fails closed here so a typo can't silently leave the check off.
+    try:
+        stale_after = int(VAULT_GIT_PUSH_STALE_AFTER)
+    except ValueError:
+        raise ValueError(
+            "VAULT_GIT_PUSH_STALE_AFTER must be an integer number of seconds"
+        )
+    if stale_after < 0:
+        raise ValueError(
+            "VAULT_GIT_PUSH_STALE_AFTER must be a non-negative integer (0 disables "
+            "the push check)"
+        )
 
     # When a remote is configured (the default), it must actually exist in the
     # working tree -- a misconfigured remote that fails only on the first push is
