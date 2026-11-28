@@ -65,7 +65,8 @@ services:
   #   # or, against a running container:  docker exec -it <container> bootstrap
   # See obsidian-sync/README.md.
   obsidian-sync:
-    profiles: ["obsidian"]
+    # Also in `nested`: the nested sidecar never runs without the main one.
+    profiles: ["obsidian", "nested"]
     build: ./obsidian-sync
     restart: unless-stopped
 
@@ -73,6 +74,12 @@ services:
     # of the shared vault working tree. Must match the vault mount below.
     environment:
       - "VAULT_PATH=${VAULT_PATH:-/vault}"
+      # Optional sync settings, passed through by name: set in .env they reach
+      # the container, unset they stay unset and ob's own values are left alone.
+      # Don't write these as "X=${X:-}", which would always set them (empty) and
+      # clear the setting. See "Sync settings" in obsidian-sync/README.md.
+      - SYNC_CONFIGS
+      - SYNC_FILE_TYPES
 
     volumes:
       # SAME vault working tree the mcp service mounts. Device edits synced down
@@ -89,8 +96,8 @@ services:
   # remote vault (e.g. a folder shared with a team, inside a vault they never
   # see). The main sidecar syncs the whole vault, folder included; this one keeps
   # the folder in step with the second remote. Same image, own config volume.
-  # Opt-in via the `nested` profile, alongside `obsidian`:
-  #   docker compose --profile obsidian --profile nested up -d
+  # Opt-in via the `nested` profile, which also selects the main sidecar:
+  #   docker compose --profile nested up -d
   # Bootstrap it like the main sidecar (docker exec -it <container> bootstrap),
   # picking the folder's remote. NESTED_SYNC_SUBPATH is the folder's path
   # relative to the vault root; the entry point refuses to start if it is empty
@@ -103,8 +110,14 @@ services:
       - "NESTED_PARENT=${VAULT_PATH:-/vault}"
       - "VAULT_PATH=${VAULT_PATH:-/vault}/${NESTED_SYNC_SUBPATH:-}"
       - "SYNC_DEVICE_NAME=${NESTED_SYNC_DEVICE_NAME:-headless-nested}"
-      # Settings (.obsidian) belong to the outer vault: don't sync them here.
-      - "SYNC_CONFIGS="
+      # Settings (.obsidian) belong to the outer vault, so settings sync is off
+      # unless NESTED_SYNC_CONFIGS names categories. The file-type default is
+      # ob's own. Both use "-" (not ":-"): an empty value is passed on as empty.
+      - "SYNC_CONFIGS=${NESTED_SYNC_CONFIGS-}"
+      - "SYNC_FILE_TYPES=${NESTED_SYNC_FILE_TYPES-image,audio,video,pdf}"
+    # Start order only: the main client first, then this one.
+    depends_on:
+      - obsidian-sync
     volumes:
       - "${VAULT_HOST_PATH:-./vault}:${VAULT_PATH:-/vault}"
       - "nested_config:/home/ob/.config/obsidian-headless"
