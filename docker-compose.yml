@@ -80,6 +80,9 @@ services:
       # clear the setting. See "Sync settings" in obsidian-sync/README.md.
       - SYNC_CONFIGS
       - SYNC_FILE_TYPES
+      # Optional heartbeat to a push-style monitor, sent while sync is fresh.
+      # Passed the same way: unset in .env, no heartbeat.
+      - SYNC_HEARTBEAT_URL
 
     volumes:
       # SAME vault working tree the mcp service mounts. Device edits synced down
@@ -115,6 +118,10 @@ services:
       # ob's own. Both use "-" (not ":-"): an empty value is passed on as empty.
       - "SYNC_CONFIGS=${NESTED_SYNC_CONFIGS-}"
       - "SYNC_FILE_TYPES=${NESTED_SYNC_FILE_TYPES-image,audio,video,pdf}"
+      # This client's own heartbeat URL: a separate monitor from the main
+      # sidecar's, never inherited from SYNC_HEARTBEAT_URL. Unset arrives here
+      # as empty, and empty means no heartbeat.
+      - "SYNC_HEARTBEAT_URL=${NESTED_SYNC_HEARTBEAT_URL-}"
     # Start order only: the main client first, then this one.
     depends_on:
       - obsidian-sync
