@@ -162,6 +162,8 @@ them.
 | `VAULT_MCP_HOST` | `0.0.0.0` | Bind address. Must bind all interfaces inside a container to be reachable. |
 | `VAULT_MCP_ALLOWED_HOSTS` | — | Extra hostnames allowed through DNS-rebinding protection (comma-separated). Add your proxy/tunnel hostname. |
 | `VAULT_MCP_PUBLIC_URL` | — | Canonical public origin advertised in OAuth discovery and auth challenges. Empty = derive per request. |
+| `VAULT_MCP_HEARTBEAT_URL` | — | Optional http(s) URL the upstream server pings while its process is alive. Empty = disabled. See [Monitoring](#monitoring). |
+| `VAULT_MCP_HEARTBEAT_INTERVAL` | `60` | Seconds between those pings. Positive integer. |
 | `VAULT_OAUTH_*` | see `.env.example` | Optional OAuth (client id/secret, login gate, redirect URIs) for the Claude app browser integration. |
 
 ### Additional extensions (`VAULT_MCP_EXTENSIONS`)
@@ -219,9 +221,14 @@ on, then review the rest.
 | `VAULT_GIT_GIT_AUTHOR_NAME` | _(empty)_ | Commit author name. Empty = git's configured identity. |
 | `VAULT_GIT_GIT_AUTHOR_EMAIL` | _(empty)_ | Commit author email. Empty = git's configured identity. |
 | `VAULT_GIT_STAMP` | _(empty / on)_ | Frontmatter timestamp stamping. On by default; a falsey value (`0`/`false`/`no`/`off`) commits MCP-written files unstamped. |
-| `VAULT_GIT_HEARTBEAT_URL` | _(empty)_ | Optional http(s) URL pinged after each successful push. Empty = disabled; never fires in commit-only mode. |
+| `VAULT_GIT_HEARTBEAT_URL` | _(empty)_ | Optional http(s) URL pinged when a push cycle ends with nothing owed to the remote and the worker is not degraded. Empty = disabled; never fires in commit-only mode. See [Monitoring](#monitoring). |
+| `VAULT_GIT_HEARTBEAT_INTERVAL` | `60` | Minimum seconds between those pings. A floor, not the monitor's interval. Positive integer. |
 
 ## Obsidian Sync sidecar
+
+The sidecars' own settings (`SYNC_*`, `NESTED_SYNC_*`), including their
+heartbeat URLs, are documented in
+[`obsidian-sync/README.md`](obsidian-sync/README.md).
 
 The optional `obsidian-sync` sidecar runs Obsidian Headless Sync against the
 same vault working tree, so a device edit synced down lands on disk where the
@@ -245,7 +252,10 @@ Do not expose the published port directly to the internet.
 
 ## Monitoring
 
-Four independent layers, each answering a different question:
+Five independent layers, each answering a different question. The two
+healthchecks report into Docker. The three heartbeats are outbound pings to a
+push-style monitor (Uptime Kuma, Healthchecks.io and the like), which alerts
+when the pings stop, so they also catch a dead container or host.
 
 - **mcp container healthcheck** — the image `HEALTHCHECK`
   (`obsidian-git-sync-healthcheck`), so `docker compose ps` reports health.
@@ -258,17 +268,54 @@ Four independent layers, each answering a different question:
   `SYNC_STALE_AFTER`, default 180s. See `obsidian-sync/README.md`.
 - **Upstream liveness heartbeat** (`VAULT_MCP_HEARTBEAT_URL`) — the upstream
   server's outbound liveness ping. Answers: is the server process alive?
-- **Git-sync push heartbeat** (`VAULT_GIT_HEARTBEAT_URL`) — fired by the
-  worker after each successful push. Answers: is sync actually reaching the
-  remote? (Never fires in commit-only mode.) This is the recommended way to
-  catch a push outage: the monitor is outside the container, so it also
-  notices a dead container or host.
+- **Git-sync heartbeat** (`VAULT_GIT_HEARTBEAT_URL`) — fired by the worker
+  each time a push cycle ends with nothing owed to the remote, whether it just
+  pushed or had nothing to push. Answers: is git sync working, and is the
+  remote up to date? (Never fires in commit-only mode.) This is the recommended
+  way to catch a push outage.
+- **Sidecar sync heartbeat** (`SYNC_HEARTBEAT_URL`, and
+  `NESTED_SYNC_HEARTBEAT_URL` for the nested sidecar) — sent by the sidecar's
+  healthcheck each time the freshness check passes. Same signal and same 30s
+  cadence as the sidecar healthcheck: the healthcheck tells Docker, the
+  heartbeat tells something outside the host. See `obsidian-sync/README.md`.
+
+### Wiring a push monitor
+
+Create one push monitor per heartbeat and put its URL in `.env`. All are
+disabled until set.
+
+| Heartbeat | Variable | A ping means | Silence means | Monitor interval |
+|---|---|---|---|---|
+| Upstream liveness | `VAULT_MCP_HEARTBEAT_URL` | The server process is alive. Says nothing about git or Sync. | The process, container or host is down. | 120s (twice `VAULT_MCP_HEARTBEAT_INTERVAL`) |
+| Git sync | `VAULT_GIT_HEARTBEAT_URL` | The worker is running, its last git work succeeded, and the remote has every commit. | The worker is dead, cannot stage or commit, or cannot push. The `mcp` logs say which. | 600s (twice `VAULT_GIT_PUSH_MAX_INTERVAL`) |
+| Sidecar sync | `SYNC_HEARTBEAT_URL` | `ob` wrote its sync log within `SYNC_STALE_AFTER`. | Sync is wedged or stopped, the sidecar was never bootstrapped, or the host is down. | 90s (three 30s pings) |
+| Nested sidecar sync | `NESTED_SYNC_HEARTBEAT_URL` | As above, for the nested client. | As above. | 90s |
+
+"Monitor interval" is how long the monitor waits for a ping before it calls
+the service down (Uptime Kuma's "Heartbeat Interval" on a push monitor).
+
+- **The git-sync interval follows the push interval, not the heartbeat floor.**
+  An idle worker pings about once per `VAULT_GIT_HEARTBEAT_INTERVAL` (60s). A
+  worker under constant writes has commits waiting until its next push, up to
+  `VAULT_GIT_PUSH_MAX_INTERVAL` (300s) away, and stays quiet until then. A
+  monitor set to 60s would flap under load.
+- **After a restart the git-sync heartbeat waits for a real push.** The worker
+  always attempts a push first, so a container restarted while the remote is
+  unreachable stays silent.
+- **The container must be able to reach the URL.** A public hostname behind an
+  authenticating proxy rejects the pings. Use an address that skips the proxy,
+  such as the monitor's address on the Docker network or LAN.
+- **A heartbeat URL is a secret.** The token is in the path, and anyone who has
+  it can keep the monitor green. Keep it in `.env`, never in committed
+  configuration. Failed pings log the host and error type only.
+- A heartbeat that fails to send never affects sync or container health.
 
 **Detection is not recovery.** Neither Docker nor Compose restarts a container
 because it went unhealthy — `restart: unless-stopped` acts on a process that
 *exits*, and a hung process never does. To turn an unhealthy verdict into a
 restart you need something watching health: an orchestrator configured to act on
-it, Swarm, or an external supervisor.
+it, Swarm, or an external supervisor. The heartbeats do not change this:
+they get the verdict to a monitor that can alert a person, and restart nothing.
 
 ### Push failures
 
