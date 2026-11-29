@@ -6,7 +6,17 @@
 
 services:
   mcp:
-    build: .
+    # MCP_EXTRA_PACKAGES adds Python packages to the image at build time, e.g. an
+    # extension to name in VAULT_MCP_EXTENSIONS. Unset, the build is unchanged.
+    # MCP_EXTRA_PACKAGES_GIT_TOKEN is only for packages in a private GitHub
+    # repository; it reaches the build as a secret, not a build argument.
+    # See "Additional extensions" in README.md.
+    build:
+      context: .
+      args:
+        EXTRA_PACKAGES: "${MCP_EXTRA_PACKAGES:-}"
+      secrets:
+        - extra_packages_git_token
     env_file: .env
     restart: unless-stopped
 
@@ -121,6 +131,12 @@ services:
     volumes:
       - "${VAULT_HOST_PATH:-./vault}:${VAULT_PATH:-/vault}"
       - "nested_config:/home/ob/.config/obsidian-headless"
+
+# Build-time secret for the mcp image (see the mcp service's build block). Read
+# from the environment or .env; unset, the build runs without it.
+secrets:
+  extra_packages_git_token:
+    environment: MCP_EXTRA_PACKAGES_GIT_TOKEN
 
 # Named volumes.
 volumes:
