@@ -22,6 +22,28 @@ WORKDIR /app
 COPY . .
 RUN uv pip install --system .
 
+# Optional: extra Python packages for the image, e.g. an extension to name in
+# VAULT_MCP_EXTENSIONS. Empty (the default) installs nothing and leaves the image
+# as it was. A space-separated list of requirement specifiers with no spaces
+# inside each one, e.g. "my-pkg==1.2" or "my-pkg@git+https://github.com/org/repo@<sha>".
+# Installing a package loads nothing: an extension still has to be named in
+# VAULT_MCP_EXTENSIONS.
+#
+# A private GitHub repository needs a read token. It comes in as a BuildKit
+# secret, is used for this one step, and is never written to a layer. An empty
+# or absent secret means anonymous access.
+ARG EXTRA_PACKAGES=""
+RUN --mount=type=secret,id=extra_packages_git_token,required=false \
+    if [ -n "$EXTRA_PACKAGES" ]; then \
+        token="$(cat /run/secrets/extra_packages_git_token 2>/dev/null || true)"; \
+        if [ -n "$token" ]; then \
+            export GIT_CONFIG_COUNT=1 \
+                GIT_CONFIG_KEY_0="url.https://x-access-token:${token}@github.com/.insteadOf" \
+                GIT_CONFIG_VALUE_0="https://github.com/"; \
+        fi; \
+        uv pip install --system --no-cache $EXTRA_PACKAGES; \
+    fi
+
 # Drop root: nothing here needs it, and the vault is a mounted volume.
 RUN useradd --create-home --uid 10001 appuser
 
