@@ -1,8 +1,9 @@
-"""Push-heartbeat ping helper, porting the upstream ping discipline.
+"""Git-sync heartbeat ping helper, porting the upstream ping discipline.
 
-The worker fires ``ping(url)`` after a successful push so a push-style monitor
-(Uptime Kuma, Healthchecks.io, Cronitor, …) sees that git sync reached the
-remote. The discipline is ported (not imported) from upstream's private
+The worker fires ``ping(url)`` at the end of a clean push cycle (see
+``GitWorker._maybe_beat``) so a push-style monitor (Uptime Kuma,
+Healthchecks.io, Cronitor, …) sees that git sync is healthy and the remote is
+up to date. The discipline is ported (not imported) from upstream's private
 ``server._heartbeat_ping`` / ``_NoRedirect``:
 
 - follow NO redirects -- a typo'd/compromised monitor must not bounce the ping
@@ -59,4 +60,4 @@ def ping(url: str) -> None:
         with _heartbeat_opener.open(url, timeout=10) as resp:
             resp.read(_HEARTBEAT_MAX_BYTES)
     except Exception as e:
-        logger.warning("Push heartbeat to %s failed: %s", host, type(e).__name__)
+        logger.warning("Git-sync heartbeat to %s failed: %s", host, type(e).__name__)
