@@ -16,7 +16,7 @@ dependencies = [
     # Pinned to a SHA, not a branch, so builds are reproducible and the Docker
     # layer cache re-resolves the dep on each bump. A rebase rewrites SHAs, so
     # re-pin after one.
-    "obsidian-web-mcp @ git+https://github.com/jjsmackay/obsidian-web-mcp@7ced03d9376ebbcdac039e30c97ec36b96845de7",
+    "obsidian-web-mcp @ git+https://github.com/jjsmackay/obsidian-web-mcp@de17534ca815c1a215519215dcaae29b6c1bd32d",
     # Formatting-preserving YAML round-trip for frontmatter stamping: preserves
     # users' quotes, key order, and comments, and (with a quote-strip post-process)
     # emits the Obsidian Linter's unquoted timestamp form so desktop and server

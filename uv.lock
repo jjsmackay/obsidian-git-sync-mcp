@@ -345,7 +345,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "obsidian-web-mcp", git = "https://github.com/jjsmackay/obsidian-web-mcp?rev=7ced03d9376ebbcdac039e30c97ec36b96845de7" },
+    { name = "obsidian-web-mcp", git = "https://github.com/jjsmackay/obsidian-web-mcp?rev=de17534ca815c1a215519215dcaae29b6c1bd32d" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "ruamel-yaml" },
@@ -355,7 +355,7 @@ provides-extras = ["dev"]
 [[package]]
 name = "obsidian-web-mcp"
 version = "0.4.0"
-source = { git = "https://github.com/jjsmackay/obsidian-web-mcp?rev=7ced03d9376ebbcdac039e30c97ec36b96845de7#7ced03d9376ebbcdac039e30c97ec36b96845de7" }
+source = { git = "https://github.com/jjsmackay/obsidian-web-mcp?rev=de17534ca815c1a215519215dcaae29b6c1bd32d#de17534ca815c1a215519215dcaae29b6c1bd32d" }
 dependencies = [
     { name = "mcp", extra = ["cli"] },
     { name = "pydantic" },
