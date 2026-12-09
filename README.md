@@ -201,6 +201,31 @@ RUN pip install --no-cache-dir my-extension-package
 ENV VAULT_MCP_EXTENSIONS=my_pkg.extension:MyExtension
 ```
 
+If you build from this repo's Compose file instead, add the package at build
+time with `MCP_EXTRA_PACKAGES` in `.env`, then rebuild:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_EXTRA_PACKAGES` | _(empty)_ | Extra Python packages for the `mcp` image: a space-separated list of requirement specifiers, with no spaces inside each one. Empty = the image as published. |
+| `MCP_EXTRA_PACKAGES_GIT_TOKEN` | _(empty)_ | Token for packages in a private GitHub repository. Passed to the build as a secret; not kept in the image. |
+
+```bash
+# .env
+MCP_EXTRA_PACKAGES=my-pkg@git+https://github.com/org/repo@<commit-sha>
+VAULT_MCP_EXTENSIONS=my_pkg.extension:MyExtension
+```
+
+```bash
+docker compose build mcp && docker compose up -d
+```
+
+Pin what you install to a version or a commit. Installing a package loads
+nothing; the extension still has to be named in `VAULT_MCP_EXTENSIONS`. A
+token set in `.env` is also visible inside the running container, since the
+service reads `.env` as its `env_file`; export it in the shell that runs the
+build if that matters to you. Outside Compose, the same thing is
+`docker build --build-arg EXTRA_PACKAGES=... --secret id=extra_packages_git_token,env=TOKEN .`
+
 ### Git-sync extension (`VAULT_GIT_*`)
 
 Disabled by default. Set `VAULT_GIT_ENABLED` truthy to turn the extension
