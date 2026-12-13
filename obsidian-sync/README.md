@@ -110,6 +110,56 @@ docker exec <container> healthcheck          # prints the age, exits 0 / 1
 docker inspect --format '{{json .State.Health}}' <container>
 ```
 
+`healthcheck` only reads a file's mtime. It makes no network call, so running
+it by hand never sends a heartbeat.
+
+## Heartbeat
+
+Container health goes no further than Docker. To get the same verdict to
+something that can alert, set `SYNC_HEARTBEAT_URL` in `.env` to the URL of a
+push-style monitor (Uptime Kuma, Healthchecks.io and the like):
+
+```bash
+# .env
+SYNC_HEARTBEAT_URL=https://monitor.example.com/api/push/<token>
+NESTED_SYNC_HEARTBEAT_URL=https://monitor.example.com/api/push/<other-token>   # nested sidecar
+```
+
+The image `HEALTHCHECK` runs `report`, which runs `healthcheck`, keeps its
+output and exit code, and sends one GET to the URL each time the check passes:
+every 30s while sync is fresh. When sync stalls the pings stop, and the monitor
+alerts on the silence. Set the monitor to expect a ping every **90s**.
+
+| | |
+|---|---|
+| Ping sent | each passing healthcheck (30s), from `report` |
+| No ping | stale or missing `sync.log`, stopped container, dead host |
+| Time to alert | `SYNC_STALE_AFTER` (180s) plus the monitor's interval |
+| Disabled | `SYNC_HEARTBEAT_URL` unset or empty (the default) |
+
+- **One monitor per sidecar.** The nested sidecar reads
+  `NESTED_SYNC_HEARTBEAT_URL` and never the main sidecar's URL. Two clients
+  pinging one monitor would let either keep it green.
+- **An un-bootstrapped sidecar never pings**, so its monitor reads down until
+  you bootstrap.
+- **A failed ping never changes container health.** It adds one line to the
+  health output, naming the host and the error only (`heartbeat: to
+  monitor.example.com failed: ECONNREFUSED`), visible with `docker inspect`
+  as above, not in `docker logs`. The URL is never printed: its path is the
+  secret.
+- **No redirects are followed**, and the ping gives up after 5s. A 3xx counts
+  as a failure, so use the monitor's final URL.
+- **The container must reach the URL.** A public hostname behind an
+  authenticating proxy rejects the pings; use an address that skips the proxy.
+- The URL is not checked at start. A typo shows as a failure line and a monitor
+  that never goes green; it does not stop sync.
+
+Test the wiring without waiting for the next check:
+
+```bash
+docker exec <container> heartbeat-ping       # sends one ping; exits 0 / 1, or 2 with no URL
+```
+
 ### Why not a liveness probe
 
 This check exists because of a real three-day outage. `ob` lost its connection,
@@ -126,8 +176,9 @@ indefinitely"), but the missing *signal* is the durable problem, hence this
 check.
 
 > **Detection is not recovery.** An unhealthy container is not restarted by
-> Docker or Compose. To act on this automatically you need an orchestrator
-> watching container health, Swarm, or an external supervisor.
+> Docker or Compose, and the heartbeat only tells a monitor. To act on a stall
+> automatically you need an orchestrator watching container health, Swarm, or
+> an external supervisor.
 
 ## Re-bootstrap (switch account or redo)
 
@@ -209,14 +260,18 @@ sync start (and by `bootstrap`), so a changed value takes effect on restart.
 | `SYNC_DEVICE_NAME` | Device name in Sync version history (default `headless`; read by `bootstrap` only) |
 | `SYNC_CONFIGS` | If set, passed to `ob sync-config --configs` (empty = no settings sync) |
 | `SYNC_FILE_TYPES` | If set, passed to `ob sync-config --file-types` (empty = no attachments) |
+| `SYNC_HEARTBEAT_URL` | If non-empty, pinged after each passing healthcheck. See [Heartbeat](#heartbeat) |
 
-Set them in `.env`. Each sidecar has its own pair:
+Set them in `.env`. Each sidecar has its own:
 
 | In `.env` | Reaches | When unset |
 |---|---|---|
 | `SYNC_CONFIGS`, `SYNC_FILE_TYPES` | main sidecar | not passed; `ob`'s current values stay |
 | `NESTED_SYNC_CONFIGS` | nested sidecar, as `SYNC_CONFIGS` | empty: settings sync off |
 | `NESTED_SYNC_FILE_TYPES` | nested sidecar, as `SYNC_FILE_TYPES` | `image,audio,video,pdf`, `ob`'s default |
+| `SYNC_HEARTBEAT_URL` | main sidecar | not passed; no heartbeat |
+| `NESTED_SYNC_HEARTBEAT_URL` | nested sidecar, as `SYNC_HEARTBEAT_URL` | empty: no heartbeat |
 
 An empty value is a value: `SYNC_FILE_TYPES=` in `.env` clears the list. Leave a
-line out, or commented, to leave the setting alone.
+line out, or commented, to leave the setting alone. The heartbeat URLs are the
+exception: empty and unset both mean no heartbeat.

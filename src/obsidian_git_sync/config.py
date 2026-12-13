@@ -84,14 +84,25 @@ PUSH_STATE_PATH = Path("/tmp/obsidian-git-sync/push-state.json")
 VAULT_GIT_GIT_AUTHOR_NAME = os.environ.get("VAULT_GIT_GIT_AUTHOR_NAME", "")
 VAULT_GIT_GIT_AUTHOR_EMAIL = os.environ.get("VAULT_GIT_GIT_AUTHOR_EMAIL", "")
 
-# Optional push heartbeat. When set, the worker GETs this URL after each
-# successful push so a push-style monitor sees git sync reached the remote.
+# Optional git-sync heartbeat. When set, the worker GETs this URL at the end of
+# a push cycle that leaves nothing owed to the remote (a push just succeeded, or
+# there was nothing to push) while it is not degraded, so a push-style monitor
+# sees a regular beat for as long as git sync is healthy.
 # EMPTY = disabled (the default). Kept raw and parsed/validated in
 # validate_gitsync() so a malformed URL fails closed at startup. The value may be
 # a capability URL (secret in the path), so it is never echoed in errors/logs.
 #
 #   VAULT_GIT_HEARTBEAT_URL -- an http(s) URL with a host, or "" to disable.
 VAULT_GIT_HEARTBEAT_URL = os.environ.get("VAULT_GIT_HEARTBEAT_URL", "")
+
+# Minimum spacing (seconds) between git-sync heartbeats. An idle worker reaches
+# the end of a push cycle every debounce window, far more often than a monitor
+# wants. A floor only: under sustained writes a healthy worker can go up to
+# VAULT_GIT_PUSH_MAX_INTERVAL between beats. Named after the upstream server's
+# VAULT_MCP_HEARTBEAT_INTERVAL, with the same default.
+#
+#   VAULT_GIT_HEARTBEAT_INTERVAL -- positive integer seconds (default 60).
+VAULT_GIT_HEARTBEAT_INTERVAL = os.environ.get("VAULT_GIT_HEARTBEAT_INTERVAL", "60")
 
 # Frontmatter stamping toggle. Unlike the extension's master switch this defaults
 # ENABLED ("" => on): stamping is the project's reason for existing, so the safe
@@ -231,6 +242,15 @@ def heartbeat_url() -> str:
     return VAULT_GIT_HEARTBEAT_URL.strip()
 
 
+def heartbeat_interval() -> int:
+    """Return the minimum spacing between git-sync heartbeats, in seconds.
+
+    Parses ``VAULT_GIT_HEARTBEAT_INTERVAL`` -- call only after
+    ``validate_gitsync()`` has accepted it.
+    """
+    return int(VAULT_GIT_HEARTBEAT_INTERVAL)
+
+
 def validate_gitsync() -> None:
     """Validate git-sync configuration at startup; raise ``ValueError`` if invalid.
 
@@ -365,7 +385,18 @@ def validate_gitsync() -> None:
             "VAULT_GIT_GIT_AUTHOR_NAME and VAULT_GIT_GIT_AUTHOR_EMAIL"
         )
 
-    # Optional push heartbeat. Empty = disabled (valid). When set, it must be an
+    # Heartbeat floor: a positive integer, checked whether or not a URL is set,
+    # like every other interval here. Zero would beat every debounce window.
+    try:
+        hb_interval = int(VAULT_GIT_HEARTBEAT_INTERVAL)
+    except ValueError:
+        raise ValueError(
+            "VAULT_GIT_HEARTBEAT_INTERVAL must be an integer number of seconds"
+        )
+    if hb_interval <= 0:
+        raise ValueError("VAULT_GIT_HEARTBEAT_INTERVAL must be a positive integer")
+
+    # Optional git-sync heartbeat. Empty = disabled (valid). When set, it must be an
     # http(s) URL with a host, mirroring upstream validate_heartbeat (incl. the
     # port-parse so a malformed port fails closed). The URL is a capability URL
     # (secret in the path), so the messages name only the var, never the value.

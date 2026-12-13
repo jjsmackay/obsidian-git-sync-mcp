@@ -794,25 +794,44 @@ def test_from_config_no_credential_helper_without_token(vault_dir, monkeypatch):
     assert w.git.credential_helper is None
 
 
-# --- Push heartbeat (spec: monitoring) -----------------------------------------
+# --- Git-sync heartbeat (spec: monitoring) -------------------------------------
 
 _HEARTBEAT_URL = "https://monitor.example/ping/abc123"
 
 
-def test_successful_push_fires_one_heartbeat(git_remote_vault, monkeypatch):
+class _Mono:
+    """A hand-advanced monotonic clock for the heartbeat floor."""
+
+    def __init__(self):
+        self.t = 1000.0
+
+
+@pytest.fixture
+def pings(monkeypatch):
+    """Every URL the worker pings, in order, with the network stubbed out."""
+    sent = []
+    monkeypatch.setattr(
+        "obsidian_git_sync.worker.heartbeat.ping", lambda url: sent.append(url)
+    )
+    return sent
+
+
+def _beating_worker(vault, clock=None, **kw):
+    kw.setdefault("remote", "origin")
+    kw.setdefault("branch", "main")
+    kw.setdefault("heartbeat_url", _HEARTBEAT_URL)
+    w = make_worker(EventQueue(), vault, **kw)
+    if clock is not None:
+        w._now = lambda: clock.t
+    return w
+
+
+def test_successful_push_fires_one_heartbeat(git_remote_vault, pings):
     """A successful push to the bare remote fires exactly one ping with the URL."""
     vault, _bare = git_remote_vault
     (vault / "a.md").write_text("x")
 
-    pings = []
-    monkeypatch.setattr(
-        "obsidian_git_sync.worker.heartbeat.ping", lambda url: pings.append(url)
-    )
-
-    w = make_worker(
-        EventQueue(), vault, remote="origin", branch="main",
-        heartbeat_url=_HEARTBEAT_URL,
-    )
+    w = _beating_worker(vault)
     w._handle_event(SyncEvent.mcp_write("created", ["a.md"]))
     w._maybe_push()
 
@@ -820,72 +839,189 @@ def test_successful_push_fires_one_heartbeat(git_remote_vault, monkeypatch):
     assert pings == [_HEARTBEAT_URL]
 
 
-def test_failed_push_fires_no_heartbeat(git_remote_vault, tmp_path, monkeypatch):
-    """A failed push (bad remote URL) fires no ping."""
+def test_failed_push_fires_no_heartbeat(git_remote_vault, tmp_path, pings):
+    """A failed push (bad remote URL) fires no ping, on that cycle or later ones."""
     vault, _bare = git_remote_vault
     (vault / "a.md").write_text("x")
+    clock = _Mono()
 
-    pings = []
-    monkeypatch.setattr(
-        "obsidian_git_sync.worker.heartbeat.ping", lambda url: pings.append(url)
-    )
-
-    w = make_worker(
-        EventQueue(), vault, remote="origin", branch="main",
-        heartbeat_url=_HEARTBEAT_URL,
-    )
+    w = _beating_worker(vault, clock)
     w._handle_event(SyncEvent.mcp_write("created", ["a.md"]))
     git(vault, "remote", "set-url", "origin", str(tmp_path / "does-not-exist.git"))
     w._maybe_push()  # must not raise
+    clock.t += 3600
+    w._maybe_push()
 
     assert w._unpushed is True
     assert pings == []
 
 
-def test_commit_only_mode_fires_no_heartbeat(git_remote_vault, monkeypatch):
-    """Commit-only mode (no remote) never reaches a push, so it never pings."""
+def test_idle_clean_worker_beats(git_remote_vault, pings):
+    """Nothing to push, not degraded -> the remote is up to date, so beat."""
+    vault, _bare = git_remote_vault
+    w = _beating_worker(vault)
+    w._unpushed = False  # as after an earlier successful push
+
+    w._maybe_push()
+
+    assert pings == [_HEARTBEAT_URL]
+
+
+def test_degraded_worker_does_not_beat_then_resumes(git_remote_vault, pings):
+    """A worker that cannot stage owes the remote nothing, and must still be silent."""
+    vault, _bare = git_remote_vault
+    clock = _Mono()
+    w = _beating_worker(vault, clock)
+    w._maybe_push()  # startup push
+    assert pings == [_HEARTBEAT_URL]
+
+    lock = make_lock(vault)
+    (vault / "a.md").write_text("x")
+    w._handle_event(SyncEvent.sync_sweep("timer"))
+    assert w.degraded is True and w._unpushed is False
+    clock.t += 3600
+    w._maybe_push()
+    assert pings == [_HEARTBEAT_URL]
+
+    lock.unlink()
+    w._handle_event(SyncEvent.sync_sweep("timer"))  # clean cycle; commits the backlog
+    assert w.degraded is False
+    w._maybe_push()
+    assert pings == [_HEARTBEAT_URL] * 2
+
+
+def test_no_beat_after_startup_until_a_push_succeeds(git_remote_vault, tmp_path, pings):
+    """A fresh worker starts owing a push, so its first beat follows a real one."""
+    vault, _bare = git_remote_vault
+    good = git(vault, "remote", "get-url", "origin").strip()
+    git(vault, "remote", "set-url", "origin", str(tmp_path / "does-not-exist.git"))
+    clock = _Mono()
+
+    w = _beating_worker(vault, clock)  # nothing committed, nothing pending
+    for _ in range(3):  # a push-failure streak
+        w._maybe_push()
+        clock.t += 3600
+    assert w._push_streak is not None
+    assert pings == []
+
+    git(vault, "remote", "set-url", "origin", good)
+    w._maybe_push()
+    assert pings == [_HEARTBEAT_URL]
+
+
+def test_heartbeat_floor_collapses_rapid_cycles(git_remote_vault, pings):
+    """Several eligible cycles inside one interval send one ping; the first is immediate."""
+    vault, _bare = git_remote_vault
+    clock = _Mono()
+    w = _beating_worker(vault, clock, heartbeat_interval=60)
+
+    w._maybe_push()
+    assert len(pings) == 1  # first eligible cycle: no waiting out an interval
+    for _ in range(5):
+        clock.t += 10
+        w._maybe_push()
+    assert len(pings) == 1  # t+50
+
+    clock.t += 10  # t+60
+    w._maybe_push()
+    assert len(pings) == 2
+
+
+def test_heartbeat_interval_override_is_honoured(git_remote_vault, pings):
+    vault, _bare = git_remote_vault
+    clock = _Mono()
+    w = _beating_worker(vault, clock, heartbeat_interval=5)
+
+    w._maybe_push()
+    clock.t += 5
+    w._maybe_push()
+
+    assert len(pings) == 2
+
+
+def test_failing_monitor_is_tried_once_per_interval(git_remote_vault, monkeypatch):
+    """The floor counts attempts, not successes: a dead monitor is not hammered."""
+    vault, _bare = git_remote_vault
+    clock = _Mono()
+    attempts = []
+
+    def unreachable(url, timeout=None):
+        attempts.append(url)
+        raise OSError("connection refused")
+
+    monkeypatch.setattr("obsidian_git_sync.heartbeat._heartbeat_opener.open", unreachable)
+    w = _beating_worker(vault, clock, heartbeat_interval=60)
+
+    w._maybe_push()
+    clock.t += 10
+    w._maybe_push()
+
+    assert len(attempts) == 1
+
+
+def test_shutdown_flush_does_not_beat(git_remote_vault, pings):
+    """stop() flushes but never beats, with or without something to push."""
+    vault, bare = git_remote_vault
+    (vault / "a.md").write_text("x")
+
+    w = _beating_worker(vault)
+    w._handle_event(SyncEvent.mcp_write("created", ["a.md"]))
+    w.stop()  # thread never started: just the final flush
+
+    assert w._unpushed is False  # the flush itself still pushed
+    w.stop()  # idle this time
+    assert pings == []
+
+
+def test_commit_only_mode_fires_no_heartbeat(git_remote_vault, pings):
+    """Commit-only mode (no remote) never beats, with or without commits."""
     vault, _bare = git_remote_vault
     (vault / "a.md").write_text("x")
 
-    pings = []
-    monkeypatch.setattr(
-        "obsidian_git_sync.worker.heartbeat.ping", lambda url: pings.append(url)
-    )
-
-    w = make_worker(EventQueue(), vault, remote="", branch="main", heartbeat_url=_HEARTBEAT_URL)
+    w = _beating_worker(vault, remote="")
+    w._maybe_push()  # idle
     w._handle_event(SyncEvent.mcp_write("created", ["a.md"]))
     w._maybe_push()
 
     assert pings == []
 
 
-def test_no_heartbeat_url_never_pings(git_remote_vault, monkeypatch):
+def test_no_heartbeat_url_never_pings(git_remote_vault, pings):
     """No URL configured -> no ping even on a successful push."""
     vault, _bare = git_remote_vault
     (vault / "a.md").write_text("x")
 
-    pings = []
-    monkeypatch.setattr(
-        "obsidian_git_sync.worker.heartbeat.ping", lambda url: pings.append(url)
-    )
-
-    w = make_worker(EventQueue(), vault, remote="origin", branch="main")  # no heartbeat_url
+    w = _beating_worker(vault, heartbeat_url="")
     w._handle_event(SyncEvent.mcp_write("created", ["a.md"]))
     w._maybe_push()
+    w._maybe_push()  # idle
 
     assert w._unpushed is False
     assert pings == []
 
 
-def test_from_config_passes_heartbeat_url(gitsync_enabled, git_remote_vault, monkeypatch):
-    """from_config wires config.heartbeat_url() into the worker."""
+def test_running_worker_beats_while_idle(git_remote_vault, pings):
+    """The real loop: no events at all, and the beat still arrives."""
+    vault, _bare = git_remote_vault
+    w = _beating_worker(vault, heartbeat_interval=0.05)
+    w.start()
+    try:
+        assert wait_until(lambda: len(pings) >= 2)
+    finally:
+        w.stop()
+
+
+def test_from_config_passes_heartbeat_url_and_interval(gitsync_enabled, git_remote_vault, monkeypatch):
+    """from_config wires the heartbeat URL and interval into the worker."""
     monkeypatch.setattr(config, "VAULT_GIT_REMOTE", "origin")
     monkeypatch.setattr(config, "VAULT_GIT_HEARTBEAT_URL", _HEARTBEAT_URL)
 
     import obsidian_vault_mcp.config as upstream_config
 
+    monkeypatch.setattr(config, "VAULT_GIT_HEARTBEAT_INTERVAL", "45")
     w = GitWorker.from_config(EventQueue(), upstream_config.VAULT_PATH)
     assert w._heartbeat_url == _HEARTBEAT_URL
+    assert w._heartbeat_interval == 45
 
 
 # --- Heartbeat config validation (spec: validated fail-closed) -----------------
@@ -922,3 +1058,16 @@ def test_validate_error_does_not_echo_url(gitsync_enabled, git_vault_dir, monkey
         config.validate_gitsync()
     assert "super-secret-token" not in str(exc.value)
     assert "secret-host" not in str(exc.value)
+
+
+def test_heartbeat_interval_defaults_to_60(gitsync_enabled, git_vault_dir):
+    config.validate_gitsync()  # the default validates
+    assert config.heartbeat_interval() == 60
+
+
+@pytest.mark.parametrize("bad", ["abc", "1.5", "", "0", "-5"])
+def test_validate_rejects_bad_heartbeat_interval(gitsync_enabled, git_vault_dir, monkeypatch, bad):
+    """Checked with or without a URL: a typo must not wait for the URL to matter."""
+    monkeypatch.setattr(config, "VAULT_GIT_HEARTBEAT_INTERVAL", bad)
+    with pytest.raises(ValueError, match="VAULT_GIT_HEARTBEAT_INTERVAL"):
+        config.validate_gitsync()

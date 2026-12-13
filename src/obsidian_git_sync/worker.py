@@ -125,6 +125,7 @@ class GitWorker:
         push_debounce: float = 10.0,
         push_max_interval: float = 300.0,
         heartbeat_url: str = "",
+        heartbeat_interval: float = 60.0,
         push_state_path: Path | None = None,
     ) -> None:
         self.events = events
@@ -135,8 +136,12 @@ class GitWorker:
         self._branch = branch
         self._push_debounce = push_debounce
         self._push_max_interval = push_max_interval
-        # heartbeat_url == "" -> no push heartbeat (the default).
+        # heartbeat_url == "" -> no heartbeat (the default).
         self._heartbeat_url = heartbeat_url
+        # Minimum spacing between beats, and the monotonic time of the last one
+        # attempted (None = none yet, so the first eligible cycle beats at once).
+        self._heartbeat_interval = heartbeat_interval
+        self._last_beat: float | None = None
 
         # Where the push-failure streak is recorded for the healthcheck; None
         # records nothing (tests that don't exercise it).
@@ -211,6 +216,7 @@ class GitWorker:
             push_debounce=config.push_debounce(),
             push_max_interval=config.push_max_interval(),
             heartbeat_url=config.heartbeat_url(),
+            heartbeat_interval=config.heartbeat_interval(),
             push_state_path=config.PUSH_STATE_PATH,
         )
 
@@ -247,7 +253,9 @@ class GitWorker:
         if self._thread is not None:
             self._thread.join(timeout=self.git.timeout + 5)
         # One last attempt to flush anything pending so shutdown loses no commits.
-        self._maybe_push()
+        # No heartbeat: the worker is stopping, and a hanging monitor must not
+        # hold up shutdown.
+        self._maybe_push(beat=False)
 
     # --- Event dispatch ----------------------------------------------------
 
@@ -372,16 +380,23 @@ class GitWorker:
             return self._branch
         return self.git.current_branch()
 
-    def _maybe_push(self) -> None:
-        """Push accumulated commits with the local-wins fetch/rebase/push sequence.
+    def _maybe_push(self, *, beat: bool = True) -> None:
+        """One push cycle: push anything unpushed, then beat if the cycle ended clean.
 
-        No-op when there is nothing unpushed or no remote is configured
-        (commit-only mode). Fail-soft: any git failure is logged + swallowed, the
-        ``_unpushed`` flag stays set, and the commits retry next cycle.
+        No-op when no remote is configured (commit-only mode). With nothing
+        unpushed there is no push, but the cycle still counts for the heartbeat.
+        Fail-soft: any git failure is logged + swallowed, the ``_unpushed`` flag
+        stays set, and the commits retry next cycle.
         """
-        if not self._unpushed or not self._remote:
+        if not self._remote:
             return
+        if self._unpushed:
+            self._attempt_push()
+        if beat:
+            self._maybe_beat()
 
+    def _attempt_push(self) -> None:
+        """Run one push attempt, turning anything that stops it into a failed push."""
         try:
             self._push_once()
         except subprocess.TimeoutExpired:
@@ -427,15 +442,32 @@ class GitWorker:
             self._unpushed = False
             self._last_push = self._now()
             self._record_push_success()
-            # Fire the push heartbeat only after a confirmed push (never on
-            # failure, and commit-only mode never reaches here) and only when a
-            # URL is configured. ping() is itself fail-soft, and the whole push
-            # cycle is already exception-wrapped in _maybe_push.
-            if self._heartbeat_url:
-                heartbeat.ping(self._heartbeat_url)
         else:
             # Logged + swallowed; commits stay unpushed and retry next cycle.
             self._record_push_failure(push.rc, push.stderr)
+
+    # --- Heartbeat -----------------------------------------------------------
+
+    def _maybe_beat(self) -> None:
+        """Ping the heartbeat URL if this push cycle ended with nothing wrong.
+
+        Eligible when nothing is owed to the remote and the worker is not
+        degraded. Both are needed: a worker that cannot stage owes the remote
+        nothing either. Every way a push can fail leaves ``_unpushed`` set, so
+        the push-failure streak needs no separate check. Only called in remote
+        mode (see ``_maybe_push``).
+
+        At most one beat per ``heartbeat_interval``. The time is taken before
+        the ping, so a monitor that is down is tried once per interval, not once
+        per debounce window. ``ping()`` never raises.
+        """
+        if not self._heartbeat_url or self._unpushed or self.degraded:
+            return
+        now = self._now()
+        if self._last_beat is not None and now - self._last_beat < self._heartbeat_interval:
+            return
+        self._last_beat = now
+        heartbeat.ping(self._heartbeat_url)
 
     # --- Push-failure streak -------------------------------------------------
 
